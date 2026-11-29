@@ -34,6 +34,7 @@ bot = TelegramClient(StringSession(), API_ID, API_HASH)
 # ---------- BUYURTMALAR (xotirada) ----------
 orders = {}          # summa -> {"user_id":..., "expires":...}
 user_state = {}      # user_id -> "summa_kutish"
+balances = {}        # user_id -> balans (so'm)
 lock = asyncio.Lock()
 
 
@@ -128,9 +129,12 @@ async def tolov_keldi(event):
             print("BUYURTMA TOPILMADI:", summa, flush=True)
             return
 
+        uid = order["user_id"]
+        balances[uid] = balances.get(uid, 0) + summa
         await bot.send_message(
-            order["user_id"],
-            f"✅ To'lovingiz qabul qilindi!\n💰 Summa: {fmt(summa)} so'm",
+            uid,
+            f"✅ To'lovingiz qabul qilindi!\n💰 Summa: {fmt(summa)} so'm\n"
+            f"💼 Balansingiz: {fmt(balances[uid])} so'm",
         )
         print("TOLOV QABUL:", summa, order["user_id"], flush=True)
     except Exception as e:
@@ -138,7 +142,10 @@ async def tolov_keldi(event):
 
 
 # ---------- BOT: mijoz bilan ishlash ----------
-ASOSIY_TUGMA = [[Button.text("💳 To'lov qilish", resize=True)]]
+ASOSIY_TUGMA = [
+    [Button.text("💳 To'lov qilish", resize=True)],
+    [Button.text("💰 Balans", resize=True)],
+]
 
 
 @bot.on(events.NewMessage(pattern="/start"))
@@ -152,6 +159,13 @@ async def xabar(event):
     text = (event.raw_text or "").strip()
     uid = event.sender_id
     if text.startswith("/"):
+        return
+
+    if text == "💰 Balans":
+        user_state.pop(uid, None)
+        await event.respond(
+            f"💼 Balansingiz: {fmt(balances.get(uid, 0))} so'm", buttons=ASOSIY_TUGMA
+        )
         return
 
     if text == "💳 To'lov qilish":
