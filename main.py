@@ -103,17 +103,17 @@ def kirim_mi(text):
 
 
 # ---------- USERBOT: to'lov xabarini o'qish ----------
-@userbot.on(events.NewMessage(incoming=True))
+@userbot.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def tolov_keldi(event):
     try:
         sender = await event.get_sender()
         uname = (getattr(sender, "username", "") or "").lower()
         is_bot = bool(getattr(sender, "bot", False))
         text = event.raw_text or ""
-        print("KELDI:", event.chat_id, uname, repr(text[:200]), flush=True)
-
         if not is_bot or not any(k in uname for k in BOT_KALITLARI):
             return
+
+        print("KELDI:", uname, repr(text[:200]), flush=True)
         if not kirim_mi(text):
             return
 
@@ -229,7 +229,14 @@ async def main():
     port = int(os.environ.get("PORT", "10000"))
     await asyncio.start_server(http_handle, "0.0.0.0", port)
 
-    await userbot.start()
+    await userbot.connect()
+    if not await userbot.is_user_authorized():
+        print(
+            "XATO: SESSION_STRING yaroqsiz yoki bekor qilingan. "
+            "gen_session.py bilan yangisini oling va Render Environment'ga qo'ying.",
+            flush=True,
+        )
+        sys.exit(1)
     await bot.start(bot_token=BOT_TOKEN)
 
     me = await userbot.get_me()
