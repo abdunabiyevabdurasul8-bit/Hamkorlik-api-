@@ -15,8 +15,8 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
-KARTA_RAQAM = os.environ.get("KARTA_RAQAM", "0000000000000000")
-KARTA_EGASI = os.environ.get("KARTA_EGASI", "ISM FAMILIYA")
+KARTA_RAQAM = os.environ.get("KARTA_RAQAM", "9860 6067 6078 9275")
+KARTA_EGASI = os.environ.get("KARTA_EGASI", "A.Abdurasul")
 MIN_SUMMA = int(os.environ.get("MIN_SUMMA", "1000"))
 MAX_SUMMA = int(os.environ.get("MAX_SUMMA", "10000000"))
 TOLOV_BOTLARI = [x.strip() for x in
