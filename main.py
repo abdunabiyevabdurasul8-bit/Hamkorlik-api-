@@ -1,174 +1,231 @@
-"""
-Telegram bot + avto to'lov (istalgan summa) - Render uchun.
-Hamma sozlama Render "Environment" bo'limidan olinadi.
-"""
 import os
 import re
+import sys
 import time
-import random
 import asyncio
+
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 
+# ---------- SOZLAMALAR ----------
+REQUIRED = ["API_ID", "API_HASH", "BOT_TOKEN", "SESSION_STRING", "KARTA_RAQAM", "KARTA_EGASI"]
+missing = [k for k in REQUIRED if not os.environ.get(k)]
+if missing:
+    print("YETISHMAYAPTI:", ", ".join(missing), flush=True)
+    sys.exit(1)
+
 API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-SESSION_STRING = os.environ["SESSION_STRING"]
+API_HASH = os.environ["API_HASH"].strip()
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+SESSION_STRING = os.environ["SESSION_STRING"].strip()
+KARTA_RAQAM = os.environ["KARTA_RAQAM"]
+KARTA_EGASI = os.environ["KARTA_EGASI"]
 
-KARTA_RAQAM = os.environ.get("KARTA_RAQAM", "9860 6067 6078 9275")
-KARTA_EGASI = os.environ.get("KARTA_EGASI", "A.Abdurasul")
-MIN_SUMMA = int(os.environ.get("MIN_SUMMA", "1000"))
-MAX_SUMMA = int(os.environ.get("MAX_SUMMA", "10000000"))
-TOLOV_BOTLARI = [x.strip() for x in
-                 os.environ.get("TOLOV_BOTLARI", "CardXabarBot,HUMOcardbot").split(",")]
-ORDER_VAQTI = 15 * 60
+MIN_SUMMA = 1000
+MAX_SUMMA = 10_000_000
+AMAL_QILISH = 15 * 60  # 15 daqiqa
 
-orders = []             # {"user_id", "summa", "created", "status"}
-kutayotganlar = set()
+# Qaysi botlardan kelgan xabarlar o'qiladi (username ichida shu so'z bo'lsa)
+BOT_KALITLARI = ("humo", "xabar", "uzcard")
+
+userbot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+bot = TelegramClient(StringSession(), API_ID, API_HASH)
+
+# ---------- BUYURTMALAR (xotirada) ----------
+orders = {}          # summa -> {"user_id":..., "expires":...}
+user_state = {}      # user_id -> "summa_kutish"
+lock = asyncio.Lock()
+
+
+def tozala():
+    now = time.time()
+    for s in [s for s, o in orders.items() if o["expires"] < now]:
+        del orders[s]
+
+
+def noyob_summa(base):
+    tozala()
+    if base not in orders:
+        return base
+    for q in range(1, 100):
+        if base + q not in orders:
+            return base + q
+    return None
 
 
 def fmt(n):
     return f"{n:,}".replace(",", " ")
 
 
-def faol(o):
-    return o["status"] == "kutilmoqda" and time.time() - o["created"] < ORDER_VAQTI
-
-
-def buyurtma_yarat(user_id, asosiy):
-    orders[:] = [o for o in orders if time.time() - o["created"] < 24 * 3600]
-    for o in orders:
-        if o["user_id"] == user_id and o["status"] == "kutilmoqda":
-            o["status"] = "bekor"
-    band = {o["summa"] for o in orders if faol(o)}
-    summa = asosiy
-    if summa in band:
-        for _ in range(100):
-            summa = asosiy + random.randint(1, 99)
-            if summa not in band:
-                break
+# ---------- SUMMANI AJRATISH ----------
+def son_ol(s):
+    s = s.replace("\u00a0", " ").replace(" ", "").strip()
+    if not s:
+        return None
+    if "." in s and "," in s:
+        if s.rfind(".") > s.rfind(","):
+            s = s.replace(",", "")
         else:
-            return None
-    orders.append({"user_id": user_id, "summa": summa,
-                   "created": time.time(), "status": "kutilmoqda"})
-    return summa
-
-
-def summani_ajrat(matn):
-    low = matn.lower()
-    if "➖" in matn or "списание" in low or "chiqim" in low:
-        return None
-    m = re.search(r"([\d][\d\s.,]*)\s*(?:UZS|so['’ʻ]?m|сум)", matn, re.I)
-    if not m:
-        return None
-    s = m.group(1).strip().replace(" ", "")
-    if re.search(r",\d{1,2}$", s):
-        s = s.replace(",", ".")
-    else:
-        s = s.replace(",", "")
+            s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        a, b = s.rsplit(",", 1)
+        s = a.replace(",", "") + ("." + b if len(b) == 2 else b)
+    elif "." in s:
+        a, b = s.rsplit(".", 1)
+        s = a.replace(".", "") + ("." + b if len(b) == 2 else b)
     try:
         return int(float(s))
     except ValueError:
         return None
 
 
-async def health_server():
-    """Render Web Service port kutadi. Background Worker bo'lsa kerak emas."""
-    port = os.environ.get("PORT")
-    if not port:
+def summa_top(text):
+    pats = [
+        r"➕\s*([\d][\d\s\u00a0.,]*)",
+        r"([\d][\d\s\u00a0.,]*)\s*(?:UZS|uzs|so['‘’`ʻ]?m|сум)",
+    ]
+    for p in pats:
+        m = re.search(p, text)
+        if m:
+            v = son_ol(m.group(1))
+            if v:
+                return v
+    return None
+
+
+def kirim_mi(text):
+    t = text.lower()
+    if "➖" in text:
+        return False
+    belgilar = ("➕", "пополн", "kirim", "tushum", "to'ldirish", "popolnenie")
+    return any(b in t for b in belgilar)
+
+
+# ---------- USERBOT: to'lov xabarini o'qish ----------
+@userbot.on(events.NewMessage(incoming=True))
+async def tolov_keldi(event):
+    try:
+        sender = await event.get_sender()
+        uname = (getattr(sender, "username", "") or "").lower()
+        is_bot = bool(getattr(sender, "bot", False))
+        text = event.raw_text or ""
+        print("KELDI:", event.chat_id, uname, repr(text[:200]), flush=True)
+
+        if not is_bot or not any(k in uname for k in BOT_KALITLARI):
+            return
+        if not kirim_mi(text):
+            return
+
+        summa = summa_top(text)
+        print("SUMMA:", summa, flush=True)
+        if not summa:
+            return
+
+        async with lock:
+            tozala()
+            order = orders.pop(summa, None)
+        if not order:
+            print("BUYURTMA TOPILMADI:", summa, flush=True)
+            return
+
+        await bot.send_message(
+            order["user_id"],
+            f"✅ To'lovingiz qabul qilindi!\n💰 Summa: {fmt(summa)} so'm",
+        )
+        print("TOLOV QABUL:", summa, order["user_id"], flush=True)
+    except Exception as e:
+        print("XATO (tolov_keldi):", repr(e), flush=True)
+
+
+# ---------- BOT: mijoz bilan ishlash ----------
+ASOSIY_TUGMA = [[Button.text("💳 To'lov qilish", resize=True)]]
+
+
+@bot.on(events.NewMessage(pattern="/start"))
+async def start(event):
+    user_state.pop(event.sender_id, None)
+    await event.respond("Xush kelibsiz! To'lov qilish uchun tugmani bosing 👇", buttons=ASOSIY_TUGMA)
+
+
+@bot.on(events.NewMessage(incoming=True))
+async def xabar(event):
+    text = (event.raw_text or "").strip()
+    uid = event.sender_id
+    if text.startswith("/"):
         return
 
-    async def handle(reader, writer):
-        try:
-            await reader.read(1024)
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
-            await writer.drain()
-        finally:
-            writer.close()
+    if text == "💳 To'lov qilish":
+        user_state[uid] = "summa_kutish"
+        await event.respond(
+            f"Summani yozing (so'mda).\nMinimal: {fmt(MIN_SUMMA)}, maksimal: {fmt(MAX_SUMMA)}"
+        )
+        return
 
-    server = await asyncio.start_server(handle, "0.0.0.0", int(port))
-    async with server:
-        await server.serve_forever()
+    if user_state.get(uid) != "summa_kutish":
+        await event.respond("To'lov qilish uchun tugmani bosing 👇", buttons=ASOSIY_TUGMA)
+        return
+
+    digits = re.sub(r"[\s,.]", "", text)
+    if not digits.isdigit():
+        await event.respond("Faqat raqam yozing. Masalan: 5000")
+        return
+    base = int(digits)
+    if base < MIN_SUMMA or base > MAX_SUMMA:
+        await event.respond(f"Summa {fmt(MIN_SUMMA)} dan {fmt(MAX_SUMMA)} gacha bo'lishi kerak.")
+        return
+
+    async with lock:
+        # eski buyurtmasini o'chiramiz
+        for s in [s for s, o in orders.items() if o["user_id"] == uid]:
+            del orders[s]
+        summa = noyob_summa(base)
+        if summa is None:
+            await event.respond("Hozir band, birozdan keyin urinib ko'ring.")
+            return
+        orders[summa] = {"user_id": uid, "expires": time.time() + AMAL_QILISH}
+
+    user_state.pop(uid, None)
+    await event.respond(
+        "💳 To'lov ma'lumotlari:\n\n"
+        f"Karta: `{KARTA_RAQAM}`\n"
+        f"Egasi: {KARTA_EGASI}\n"
+        f"💰 O'tkazing: **{fmt(summa)} so'm**\n\n"
+        "⚠️ Aynan shu summani o'tkazing (tiyinigacha).\n"
+        "⏳ Buyurtma 15 daqiqa amal qiladi.",
+        buttons=ASOSIY_TUGMA,
+    )
+
+
+# ---------- Render uchun kichik HTTP server ----------
+async def http_handle(reader, writer):
+    try:
+        await reader.read(1024)
+        body = b"OK"
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + body
+        )
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
 
 
 async def main():
-    user = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    bot = TelegramClient(StringSession(), API_ID, API_HASH)
+    port = int(os.environ.get("PORT", "10000"))
+    await asyncio.start_server(http_handle, "0.0.0.0", port)
 
-    async def tolov_tasdiqlandi(user_id, summa):
-        # >>> To'lov tushganda nima bo'lishini SHU YERDA yozing <<<
-        await bot.send_message(
-            user_id, f"✅ To'lovingiz qabul qilindi: {fmt(summa)} so'm")
-        print("To'landi:", user_id, summa, flush=True)
-
-    async def start(event):
-        kutayotganlar.discard(event.sender_id)
-        await event.respond(
-            "Assalomu alaykum! To'lov qilish uchun tugmani bosing.",
-            buttons=[Button.inline("💳 To'lov qilish", b"pay")])
-
-    async def pay(event):
-        kutayotganlar.add(event.sender_id)
-        await event.respond(
-            f"💰 To'lov summasini yozing (so'mda).\n"
-            f"Eng kam: {fmt(MIN_SUMMA)}, eng ko'p: {fmt(MAX_SUMMA)}")
-
-    async def summa_keldi(event):
-        uid = event.sender_id
-        if uid not in kutayotganlar:
-            return
-        matn = (event.raw_text or "").strip()
-        if matn.startswith("/"):
-            return
-        raqam = re.sub(r"[\s,.]", "", matn)
-        if not raqam.isdigit():
-            await event.respond("Iltimos, faqat raqam yozing. Masalan: 5000")
-            return
-        asosiy = int(raqam)
-        if asosiy < MIN_SUMMA or asosiy > MAX_SUMMA:
-            await event.respond(
-                f"Summa {fmt(MIN_SUMMA)} dan {fmt(MAX_SUMMA)} gacha bo'lsin.")
-            return
-        summa = buyurtma_yarat(uid, asosiy)
-        if not summa:
-            await event.respond("Hozir band, bir necha daqiqadan keyin urinib ko'ring.")
-            return
-        kutayotganlar.discard(uid)
-        izoh = ""
-        if summa != asosiy:
-            izoh = (f"\n⚠️ Bu summani boshqa mijoz ham kutayotgani uchun "
-                    f"{fmt(summa)} so'm to'lang.")
-        await event.respond(
-            f"💳 Karta: `{KARTA_RAQAM}`\n👤 {KARTA_EGASI}\n\n"
-            f"💰 Aynan shu summani o'tkazing: **{fmt(summa)} so'm**{izoh}\n"
-            f"⏳ Vaqt: 15 daqiqa\n\n"
-            f"Summa aynan bir xil bo'lishi shart, aks holda to'lov "
-            f"avtomatik tasdiqlanmaydi.")
-
-    async def yangi_xabar(event):
-        summa = summani_ajrat(event.raw_text or "")
-        if not summa:
-            return
-        for o in orders:
-            if o["summa"] == summa and faol(o):
-                o["status"] = "tolandi"
-                await tolov_tasdiqlandi(o["user_id"], summa)
-                return
-
-    bot.add_event_handler(start, events.NewMessage(pattern="/start"))
-    bot.add_event_handler(pay, events.CallbackQuery(data=b"pay"))
-    bot.add_event_handler(summa_keldi,
-                          events.NewMessage(incoming=True, func=lambda e: e.is_private))
-    user.add_event_handler(yangi_xabar, events.NewMessage(from_users=TOLOV_BOTLARI))
-
-    await user.connect()
-    if not await user.is_user_authorized():
-        raise SystemExit("SESSION_STRING yaroqsiz. gen_session.py bilan qayta oling.")
+    await userbot.start()
     await bot.start(bot_token=BOT_TOKEN)
-    print("Ishga tushdi...", flush=True)
-    await asyncio.gather(user.run_until_disconnected(),
-                         bot.run_until_disconnected(),
-                         health_server())
+
+    me = await userbot.get_me()
+    print("Ishga tushdi... Userbot akkaunt:", me.first_name, me.id, flush=True)
+
+    await asyncio.gather(
+        userbot.run_until_disconnected(),
+        bot.run_until_disconnected(),
+    )
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
